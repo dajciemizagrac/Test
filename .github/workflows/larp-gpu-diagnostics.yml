@@ -1,0 +1,42 @@
+name: Diagnose GPU alias queue regression
+on:
+  push:
+    branches:
+      - integration/larp-gpu-test-diagnostics
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: baseline
+            ref: 38ad7b5fcd92054ff9ed0b1a983bdebf46aad9fe
+          - variant: candidate
+            ref: ef964acf0dc3097b4b449251cf54b767db32d500
+    name: GPU test - ${{ matrix.variant }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+      - name: Record source revision
+        run: git rev-parse HEAD
+      - name: Isolated regression repeated three times
+        run: |
+          $failed = $false
+          foreach ($n in 1..3) {
+            Write-Host "Isolated regression attempt $n"
+            cargo test --locked -p darner-gpu --lib watch::tests::streamed_texture_written_through_an_alias_reaches_a_full_queue -- --exact --nocapture
+            if ($LASTEXITCODE -ne 0) { $failed = $true }
+          }
+          if ($failed) { exit 1 }
+      - name: Parallel GPU test suite
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p darner-gpu --lib
