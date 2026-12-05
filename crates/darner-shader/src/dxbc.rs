@@ -61,6 +61,8 @@ pub struct Container<'a> {
     pub digest: [u8; 16],
     pub version: (u16, u16),
     pub parts: Vec<Part<'a>>,
+    /// Validated container bytes, excluding any trailing data in the input.
+    pub raw: &'a [u8],
 }
 
 const HEADER_SIZE: usize = 0x20;
@@ -111,6 +113,7 @@ impl<'a> Container<'a> {
             digest,
             version,
             parts,
+            raw: data,
         })
     }
 
@@ -178,6 +181,16 @@ mod tests {
         assert_eq!(c.part(FourCC::SFI0).unwrap().data, &[1, 2, 3, 4]);
         assert_eq!(c.part(FourCC::HASH).unwrap().data.len(), 20);
         assert!(c.part(FourCC::DXIL).is_none());
+    }
+
+    #[test]
+    fn raw_excludes_trailing_input() {
+        let mut bytes = build(&[(FourCC::SFI0, &[1, 2, 3, 4])]);
+        let original_len = bytes.len();
+        bytes.extend_from_slice(&[0xAA; 16]);
+        let c = Container::parse(&bytes).unwrap();
+        assert_eq!(c.raw, &bytes[..original_len]);
+        assert_eq!(c.part(FourCC::SFI0).unwrap().data, &[1, 2, 3, 4]);
     }
 
     #[test]
