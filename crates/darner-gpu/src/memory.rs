@@ -86,8 +86,11 @@ use crate::shadow::Shadow;
 const COPIES: u32 = (1 << 12) - 1;
 /// A directory page.
 const PAGE: u64 = 1 << 16;
-/// An arena's bytes.
+/// The builder needs a full batch of spare pages at submission. Shaders that
+/// only read raw addresses can start with one small arena and grow on demand.
 const ARENA: u64 = 64 << 20;
+const FIRST_READ_ARENA: u64 = 1 << 20;
+
 /// What is compared at a time.
 const PIECE: usize = 4096;
 /// Pages held, at most (3 GiB).
@@ -176,6 +179,24 @@ struct Packed {
     header: u64,
 }
 
+#[derive(Clone, Copy)]
+struct Arena {
+    copy: usize,
+    base: usize,
+    bytes: usize,
+}
+
+impl Arena {
+    fn allocation_size(first: bool, builder_reserve: bool) -> usize {
+        if first && !builder_reserve { FIRST_READ_ARENA as usize } else { ARENA as usize }
+    }
+
+    /// The free list is popped from the end, so the lowest page goes last.
+    fn free_pages(self) -> impl Iterator<Item = (usize, usize)> {
+        (0..self.bytes).step_by(PAGE as usize).rev().map(move |offset| (self.copy, self.base + offset))
+    }
+}
+
 struct Memory {
     /// The CPU's entries (number, offset), and the copy shaders read.
     directory: (*mut u32, Arc<Shadow>),
@@ -184,8 +205,8 @@ struct Memory {
     copies: Vec<Arc<Shadow>>,
     /// Places of title buffers' copies among `copies`.
     numbers: HashMap<usize, usize>,
-    /// Arenas: place in `copies`, address.
-    arenas: Vec<(usize, usize)>,
+    /// Backing allocations in descriptor order.
+    arenas: Vec<Arena>,
     /// By title page.
     pages: HashMap<u64, Held>,
     /// Their numbers in the order they came, and where the sweep is.
@@ -538,7 +559,7 @@ impl Memory {
             self.hold(page, at, copy);
             return true;
         }
-        if !self.another() {
+        if !self.another(false) {
             return false;
         }
         let Some((copy, at)) = self.free.pop() else {
@@ -558,7 +579,7 @@ impl Memory {
     /// 4090, 11-27: 19 arenas for minutes, the recording threads 70 % in
     /// the kernel under `upload::reserve`). A reservation whose copy could
     /// not be made is given back, not left behind.
-    fn another(&mut self) -> bool {
+    fn another(&mut self, builder_reserve: bool) -> bool {
         use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
         static FAILED: AtomicU64 = AtomicU64::new(u64::MAX);
         static WHY: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -580,15 +601,16 @@ impl Memory {
                 );
             }
         };
-        let Some(at) = crate::upload::reserve(ARENA as usize) else {
+        let bytes = Arena::allocation_size(self.arenas.is_empty(), builder_reserve);
+        let Some(at) = crate::upload::reserve(bytes) else {
             failed(0);
             return false;
         };
         // Written here alone ([`Memory::bring`], [`Memory::take`]), and every
-        // write told: the kernel is not asked about 64 MiB for each list
+        // write told: the kernel is not asked about the whole arena for each list
         // that brings the arenas up to date.
-        crate::watch::own(at, ARENA as usize);
-        let Some(n) = crate::shadow::by_address(at as u64, ARENA).and_then(|s| self.number(s)) else {
+        crate::watch::own(at, bytes);
+        let Some(n) = crate::shadow::by_address(at as u64, bytes as u64).and_then(|s| self.number(s)) else {
             failed(1);
             crate::watch::disown(at);
             // SAFETY: the reservation just made, which nothing else knows of.
@@ -597,9 +619,9 @@ impl Memory {
             };
             return false;
         };
-        self.arenas.push((n, at));
-        // The lowest first.
-        self.free.extend((0..(ARENA / PAGE) as usize).rev().map(|i| (n, at + i * PAGE as usize)));
+        let arena = Arena { copy: n, base: at, bytes };
+        self.arenas.push(arena);
+        self.free.extend(arena.free_pages());
         true
     }
 
@@ -1264,7 +1286,7 @@ pub(crate) fn ready(
     if builds && crate::host::place::by_address_sources() && asks_size(written, constants, threads) {
         size_page(written[0]);
     }
-    while builds && m.free.len() < SPARE && m.pages.len() + m.free.len() < MOST && m.another() {}
+    while builds && m.free.len() < SPARE && m.pages.len() + m.free.len() < MOST && m.another(true) {}
     m.stats.uses[usize::from(builds)] += 1;
     // Once per list and page named: the builder dispatches hundreds of times
     // a frame with the same arguments.
@@ -1612,7 +1634,7 @@ mod dump {
         /// and the last frame, how often.
         pub(super) built: std::collections::BTreeMap<u64, (u64, u64, u64)>,
         /// The frame it is written at, and the copies.
-        due: Option<(u64, Vec<(ID3D12Resource, usize)>)>,
+        due: Option<(u64, Vec<(ID3D12Resource, usize, usize)>)>,
         done: bool,
     }
 
@@ -1667,15 +1689,15 @@ mod dump {
                 }
                 text += &format!("frame {}\n", self.frame);
                 for (page, held) in &self.pages {
-                    let arena = self.arenas.iter().position(|a| a.0 == held.copy).unwrap_or(usize::MAX);
-                    let at = held.at - self.arenas[arena].1;
+                    let arena = self.arenas.iter().position(|a| a.copy == held.copy).unwrap_or(usize::MAX);
+                    let at = held.at - self.arenas[arena].base;
                     text += &format!("{:#x} {arena} {at:#x}\n", page * PAGE);
                 }
                 let _ = std::fs::write(folder.join("pages.txt"), text);
-                for (n, (_, data)) in copies.iter().enumerate() {
+                for (n, (_, data, len)) in copies.iter().enumerate() {
                     // SAFETY: a mapping of an arena's bytes; the copies ran
                     // frames ago.
-                    let bytes = unsafe { std::slice::from_raw_parts(*data as *const u8, ARENA as usize) };
+                    let bytes = unsafe { std::slice::from_raw_parts(*data as *const u8, *len) };
                     let _ = std::fs::write(folder.join(format!("arena-{n}.bin")), bytes);
                 }
                 tracing::info!(arenas = copies.len(), "title memory by address: the arenas are written out");
@@ -1687,18 +1709,19 @@ mod dump {
             self.dump.done = true;
             let Some(host) = host() else { return };
             let mut copies = Vec::new();
-            for &(n, _) in &self.arenas {
-                let buffer = &self.copies[n].buffer;
-                let Some((to, data)) = host.shared_buffer(ARENA) else { break };
+            for arena in &self.arenas {
+                let buffer = &self.copies[arena.copy].buffer;
+                let len = arena.bytes as u64;
+                let Some((to, data)) = host.shared_buffer(len) else { break };
                 // SAFETY: an open list; live buffers of those sizes. The list
                 // has not used the arena yet.
                 unsafe {
                     crate::barstat::rb(&list.list, &[turn(buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-                    list.list.CopyBufferRegion(&to, 0, buffer, 0, ARENA);
+                    list.list.CopyBufferRegion(&to, 0, buffer, 0, len);
                     crate::barstat::rb(&list.list, &[turn(buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
                 }
                 list.keep(&to);
-                copies.push((to, data as usize));
+                copies.push((to, data as usize, len as usize));
             }
             self.dump.due = Some((self.frame + 12, copies));
         }
@@ -1722,6 +1745,26 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn read_only_arena_grows_without_resizing_live_pages() {
+        let small = Arena { copy: 3, base: 0x10_0000, bytes: Arena::allocation_size(true, false) };
+        let mut free: Vec<_> = small.free_pages().collect();
+        assert_eq!(free.len(), 16);
+        for page in 0..16 {
+            assert_eq!(free.pop(), Some((3, small.base + page * PAGE as usize)));
+        }
+        assert!(free.is_empty());
+
+        for (first, builder) in [(true, true), (false, true), (false, false)] {
+            let full = Arena { copy: 4, base: 0x400_0000, bytes: Arena::allocation_size(first, builder) };
+            free.extend(full.free_pages());
+            assert_eq!(free.len(), SPARE);
+            assert_eq!(free.first(), Some(&(4, full.base + full.bytes - PAGE as usize)));
+            assert_eq!(free.pop(), Some((4, full.base)));
+            free.clear();
+        }
+    }
 
     /// A timed call is counted once with its time, and taking the numbers
     /// leaves them at zero for the next line.
