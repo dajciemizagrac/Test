@@ -119,6 +119,14 @@ impl<'a> Container<'a> {
     }
 }
 
+/// Return exactly the bytes of a validated DXBC container, excluding
+/// trailing input. Preserve the public Container shape used by callers.
+pub(crate) fn validated_bytes(data: &[u8]) -> Result<&[u8], ShaderError> {
+    Container::parse(data)?;
+    let total = u32_at(data, 0x18)? as usize;
+    Ok(&data[..total])
+}
+
 /// Slice without overflowing when an offset or size is corrupt.
 fn checked_bytes(data: &[u8], at: usize, len: usize) -> Option<&[u8]> {
     data.get(at..at.checked_add(len)?)
@@ -178,6 +186,16 @@ mod tests {
         assert_eq!(c.part(FourCC::SFI0).unwrap().data, &[1, 2, 3, 4]);
         assert_eq!(c.part(FourCC::HASH).unwrap().data.len(), 20);
         assert!(c.part(FourCC::DXIL).is_none());
+    }
+
+    #[test]
+    fn raw_excludes_trailing_input() {
+        let mut bytes = build(&[(FourCC::SFI0, &[1, 2, 3, 4])]);
+        let original_len = bytes.len();
+        bytes.extend_from_slice(&[0xAA; 16]);
+        let c = Container::parse(&bytes).unwrap();
+        assert_eq!(validated_bytes(&bytes).unwrap(), &bytes[..original_len]);
+        assert_eq!(c.part(FourCC::SFI0).unwrap().data, &[1, 2, 3, 4]);
     }
 
     #[test]

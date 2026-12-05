@@ -601,8 +601,20 @@ fn program_loop_limit_in(limits: &[(String, u32)], container: &[u8]) -> Option<u
     if limits.is_empty() {
         return None;
     }
-    let hash = blake3::hash(container).to_hex();
-    limits.iter().find(|(h, _)| h.as_str() == &hash[..16]).map(|&(_, limit)| limit)
+    let lookup = |bytes: &[u8]| {
+        let hash = blake3::hash(bytes).to_hex();
+        limits.iter().find(|(h, _)| h.as_str() == &hash[..16]).map(|&(_, limit)| limit)
+    };
+    // Preserve existing explicit whole-input hashes. If there are trailing
+    // bytes, also recognise the validated DXBC container's own hash.
+    if let Some(limit) = lookup(container) {
+        return Some(limit);
+    }
+    let declared = crate::dxbc::u32_at(container, 0x18).ok()? as usize;
+    if declared >= container.len() {
+        return None;
+    }
+    lookup(crate::dxbc::validated_bytes(container).ok()?)
 }
 
 thread_local! {
@@ -2602,6 +2614,22 @@ mod tests {
         for bad in ["", "0", "-5", "lots", "0x", "4294967296"] {
             assert_eq!(parse_loop_limit(Some(bad)), LOOP_LIMIT, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn program_loop_limit_recognises_valid_container_with_trailing_bytes() {
+        let mut bytes = crate::dxbc::build(&[(crate::dxbc::FourCC::SFI0, &[1, 2, 3, 4])]);
+        let canonical = blake3::hash(&bytes).to_hex()[..16].to_owned();
+        let limits = vec![(canonical, 32)];
+        assert_eq!(super::program_loop_limit_in(&limits, &bytes), Some(32));
+        bytes.extend_from_slice(&[0xAA; 16]);
+        assert_eq!(super::program_loop_limit_in(&limits, &bytes), Some(32));
+        let padded = blake3::hash(&bytes).to_hex()[..16].to_owned();
+        let mut explicit = limits.clone();
+        explicit.push((padded, 64));
+        assert_eq!(super::program_loop_limit_in(&explicit, &bytes), Some(64));
+        bytes[0] = 0;
+        assert_eq!(super::program_loop_limit_in(&limits, &bytes), None);
     }
 
     #[test]
