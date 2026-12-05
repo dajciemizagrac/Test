@@ -3404,6 +3404,19 @@ mod tests {
     /// for the rest of the compile (whichever budget it waits with).
     #[test]
     fn a_capped_draw_waits_once_then_drops() {
+        // The frame budgets and last-present watchdog are process-wide.
+        // This test checks the once-cap, not the state left by earlier GPU tests.
+        const CHILD: &str = "DARNER_TEST_DRAW_ONCE_CAP";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "pipeline::make::tests::a_capped_draw_waits_once_then_drops", "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{}{}", String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
+            return;
+        }
+        assert_eq!(PRESENTED_US.load(Ordering::Relaxed), 0, "fresh process has not presented a frame");
         let cap = Duration::from_millis(100);
         let p = of_shaders(&["bbbbbbbbbbbbbbb1", "bbbbbbbbbbbbbbb2"], false, 3);
         // A worker has it (and never ends it here): only the wait runs.
