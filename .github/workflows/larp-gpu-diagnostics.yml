@@ -1,0 +1,56 @@
+name: Compare GPU failures on baseline and LARP candidate
+on:
+  push:
+    branches:
+      - integration/larp-gpu-diagnostics
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: baseline
+            ref: 38ad7b5fcd92054ff9ed0b1a983bdebf46aad9fe
+          - variant: candidate
+            ref: ef964acf0dc3097b4b449251cf54b767db32d500
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+      - name: Verify source commit
+        run: |
+          if ((git rev-parse HEAD) -ne '${{ matrix.ref }}') { throw 'Unexpected source commit' }
+      - name: GPU tests in isolation
+        run: |
+          $failed = 0
+          foreach ($test in @('host::card_steps::tests::shared_scratch_eliminates_flight_settle_end_to_end', 'watch::tests::streamed_texture_written_through_an_alias_reaches_a_full_queue', 'watch::watch_pipe_epoch_tests::ask_once_delta_reask_direct_carves_refreshes_and_updates_page_epochs')) {
+            for ($i = 1; $i -le 3; $i++) {
+              Write-Host "ISOLATED $test attempt $i"
+              cargo test --locked -p darner-gpu --lib $test -- --exact --nocapture
+              if ($LASTEXITCODE -ne 0) { $failed++ }
+            }
+          }
+          if ($failed -gt 0) { throw "$failed isolated test runs failed" }
+      - name: GPU suite parallel
+        if: always()
+        run: cargo test --locked -p darner-gpu --lib
+      - name: GPU suite serial
+        if: always()
+        run: cargo test --locked -p darner-gpu --lib -- --test-threads=1
+      - name: New shader regression tests
+        if: ${{ always() && matrix.variant == 'candidate' }}
+        run: |
+          $failed = 0
+          foreach ($test in @('shader_loop_limit_is_restored_after_nested_unwind', 'wide_fallback_is_restored_after_unwind', 'postfx_strips_are_restored_after_nested_unwind')) {
+            cargo test --locked -p darner-shader --lib $test -- --nocapture
+            if ($LASTEXITCODE -ne 0) { $failed++ }
+          }
+          if ($failed -gt 0) { throw "$failed shader regression tests failed" }
