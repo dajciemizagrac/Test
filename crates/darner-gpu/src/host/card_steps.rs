@@ -3635,6 +3635,28 @@ void main() {
         let shared_on = mode == "shared";
         assert_eq!(scratch_shared(), shared_on);
 
+        // A long copy does not guarantee that the producer is still in flight
+        // when a recording thread is descheduled. Hold the queue explicitly
+        // until the consumer has chosen its card-fill or refusal path.
+        struct TestGate(ID3D12Fence);
+        // SAFETY: D3D12 fences are free-threaded.
+        unsafe impl Send for TestGate {}
+        impl TestGate {
+            fn release_after_decision(self, shared: bool, before: u64) -> bool {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                let counter = &DONE[if shared { 0 } else { 3 }];
+                let expected = before + if shared { 2 } else { 1 };
+                while counter.load(Ordering::Acquire) < expected && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                let decided = counter.load(Ordering::Acquire) >= expected;
+                // SAFETY: the live fence is owned by this test. Always release
+                // the queue, even on timeout, so a failed test can settle.
+                unsafe { self.0.Signal(1) }.unwrap();
+                decided
+            }
+        }
+
         const LEN: usize = 4 << 20;
         const HALF: usize = LEN / 2;
         const ROUNDS: usize = 8;
@@ -3687,9 +3709,16 @@ void main() {
             }
             flight.keep(&patch);
             flight.close();
+            // SAFETY: a private D3D12 fence and the test's live direct queue.
+            let gate = unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+            let signal = TestGate(gate.clone());
+            let before = DONE[if shared_on { 0 } else { 3 }].load(Ordering::Relaxed);
+            let release = std::thread::spawn(move || signal.release_after_decision(shared_on, before));
+            // SAFETY: the signal thread releases this fence even on timeout.
+            unsafe { host.queue.Wait(&gate, 1) }.unwrap();
             host.execute_own(&flight);
 
-            // While `flight` is executing on the GPU, update the separate CPU
+            // While `flight` is pending on the GPU, update the separate CPU
             // buffer and submit a compute pass binding two UAV-overlapping
             // unaligned Root CBVs (`+0x10`, `+0x50`) plus one CPU-filled slot.
             for i in 0..0x20usize {
@@ -3718,7 +3747,9 @@ void main() {
             let num = host.execute_own(&pass);
             submit_us.push(t0.elapsed().as_micros() as u64);
 
+            let decided = release.join().unwrap();
             settle_now(WHY_SYNC);
+            assert!(decided, "round {round}: consumer did not choose its expected path before gate timeout");
             assert!(FINISHED.load(Ordering::Acquire) >= num);
             // SAFETY: flight and pass have landed.
             let got = unsafe { std::slice::from_raw_parts(out_data.cast_const(), 96) };
