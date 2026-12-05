@@ -1,0 +1,41 @@
+name: LARP integration Windows checks
+on:
+  push:
+    branches:
+      - integration/larp-scoped-shader-state
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  checks-and-build:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: |
+          rustup show
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Clippy default features
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Clippy all features
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - name: Workspace tests
+        run: cargo test --workspace --locked
+      - name: Asset policy
+        run: cargo xtask policy
+      - name: Release executable
+        run: cargo build --release --locked -p darner
+      - name: Upload executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: darner-windows-x64
+          path: target/release/darner.exe
+          if-no-files-found: error
