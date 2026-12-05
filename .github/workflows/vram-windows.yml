@@ -27,7 +27,7 @@ jobs:
       - run: cargo xtask policy
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-      - run: cargo test --workspace --locked
+      - run: cargo test --workspace --locked --no-fail-fast -- --test-threads=1
       - run: cargo build --release --locked -p darner
       - name: Smoke-test release executable
         run: .\target\release\darner.exe --help

@@ -88,8 +88,8 @@ const COPIES: u32 = (1 << 12) - 1;
 const PAGE: u64 = 1 << 16;
 /// The builder needs a full batch of spare pages at submission. Shaders that
 /// only read raw addresses can start with one small arena and grow on demand.
-const ARENA: u64 = 64 << 20;
-const FIRST_READ_ARENA: u64 = 1 << 20;
+const ARENA: usize = 64 << 20;
+const FIRST_READ_ARENA: usize = 1 << 20;
 
 /// What is compared at a time.
 const PIECE: usize = 4096;
@@ -187,8 +187,9 @@ struct Arena {
 }
 
 impl Arena {
-    fn allocation_size(first: bool, builder_reserve: bool) -> usize {
-        if first && !builder_reserve { FIRST_READ_ARENA as usize } else { ARENA as usize }
+    fn allocation_size(allocated_pages: usize, builder_reserve: bool) -> usize {
+        let preferred = if allocated_pages == 0 && !builder_reserve { FIRST_READ_ARENA } else { ARENA };
+        preferred.min(MOST.saturating_sub(allocated_pages) * PAGE as usize)
     }
 
     /// The free list is popped from the end, so the lowest page goes last.
@@ -601,7 +602,10 @@ impl Memory {
                 );
             }
         };
-        let bytes = Arena::allocation_size(self.arenas.is_empty(), builder_reserve);
+        let bytes = Arena::allocation_size(self.pages.len() + self.free.len(), builder_reserve);
+        if bytes == 0 {
+            return false;
+        }
         let Some(at) = crate::upload::reserve(bytes) else {
             failed(0);
             return false;
@@ -1748,7 +1752,7 @@ mod tests {
 
     #[test]
     fn read_only_arena_grows_without_resizing_live_pages() {
-        let small = Arena { copy: 3, base: 0x10_0000, bytes: Arena::allocation_size(true, false) };
+        let small = Arena { copy: 3, base: 0x10_0000, bytes: Arena::allocation_size(0, false) };
         let mut free: Vec<_> = small.free_pages().collect();
         assert_eq!(free.len(), 16);
         for page in 0..16 {
@@ -1756,13 +1760,19 @@ mod tests {
         }
         assert!(free.is_empty());
 
-        for (first, builder) in [(true, true), (false, true), (false, false)] {
-            let full = Arena { copy: 4, base: 0x400_0000, bytes: Arena::allocation_size(first, builder) };
+        for (allocated, builder) in [(0, true), (16, true), (16, false)] {
+            let full = Arena { copy: 4, base: 0x400_0000, bytes: Arena::allocation_size(allocated, builder) };
             free.extend(full.free_pages());
             assert_eq!(free.len(), SPARE);
             assert_eq!(free.first(), Some(&(4, full.base + full.bytes - PAGE as usize)));
             assert_eq!(free.pop(), Some((4, full.base)));
             free.clear();
+        }
+
+        // A small first arena leaves less than a full block before the 3 GiB cap.
+        for builder in [false, true] {
+            assert_eq!(Arena::allocation_size(MOST - SPARE + 16, builder), ARENA - small.bytes);
+            assert_eq!(Arena::allocation_size(MOST, builder), 0);
         }
     }
 
