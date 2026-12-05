@@ -614,8 +614,7 @@ fn program_loop_limit_in(limits: &[(String, u32)], container: &[u8]) -> Option<u
     if declared >= container.len() {
         return None;
     }
-    let c = Container::parse(container).ok()?;
-    lookup(c.raw)
+    lookup(crate::dxbc::validated_bytes(container).ok()?)
 }
 
 thread_local! {

@@ -61,8 +61,6 @@ pub struct Container<'a> {
     pub digest: [u8; 16],
     pub version: (u16, u16),
     pub parts: Vec<Part<'a>>,
-    /// Validated container bytes, excluding any trailing data in the input.
-    pub raw: &'a [u8],
 }
 
 const HEADER_SIZE: usize = 0x20;
@@ -113,13 +111,20 @@ impl<'a> Container<'a> {
             digest,
             version,
             parts,
-            raw: data,
         })
     }
 
     pub fn part(&self, fourcc: FourCC) -> Option<&Part<'a>> {
         self.parts.iter().find(|p| p.fourcc == fourcc)
     }
+}
+
+/// Return exactly the bytes of a validated DXBC container, excluding
+/// trailing input. Preserve the public Container shape used by callers.
+pub(crate) fn validated_bytes(data: &[u8]) -> Result<&[u8], ShaderError> {
+    Container::parse(data)?;
+    let total = u32_at(data, 0x18)? as usize;
+    Ok(&data[..total])
 }
 
 /// Slice without overflowing when an offset or size is corrupt.
@@ -189,7 +194,7 @@ mod tests {
         let original_len = bytes.len();
         bytes.extend_from_slice(&[0xAA; 16]);
         let c = Container::parse(&bytes).unwrap();
-        assert_eq!(c.raw, &bytes[..original_len]);
+        assert_eq!(validated_bytes(&bytes).unwrap(), &bytes[..original_len]);
         assert_eq!(c.part(FourCC::SFI0).unwrap().data, &[1, 2, 3, 4]);
     }
 
