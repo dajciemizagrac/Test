@@ -7500,6 +7500,19 @@ mod tests {
 
     #[test]
     fn streamed_texture_written_through_an_alias_reaches_a_full_queue() {
+        // The descriptor remap history and page-write queues are process-wide.
+        // Test the exact ordering of this heap's writes without unrelated
+        // tests publishing or evicting remap history at the same time.
+        const CHILD: &str = "DARNER_TEST_STREAMED_TEXTURE_ALIAS_QUEUE";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "watch::tests::streamed_texture_written_through_an_alias_reaches_a_full_queue", "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{}{}", String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
+            return;
+        }
         use crate::memcalls::sys::{
             MEM_PRESERVE_PLACEHOLDER, MEM_REPLACE_PLACEHOLDER, MapViewOfFile3, UnmapViewOfFile2,
         };
