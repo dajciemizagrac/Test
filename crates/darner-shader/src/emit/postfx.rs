@@ -42,10 +42,14 @@ const ALWAYS: u32 = 0xbf82_0053;
 
 /// Runs `f` with `strips` left out of what it translates.
 pub fn with_postfx_strips<R>(strips: Strips, f: impl FnOnce() -> R) -> R {
-    let before = STRIPS.replace(strips);
-    let out = f();
-    STRIPS.set(before);
-    out
+    struct Reset(Strips);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            STRIPS.set(self.0);
+        }
+    }
+    let _reset = Reset(STRIPS.replace(strips));
+    f()
 }
 
 /// The vignette's guard (`PS_Composite*` and `PS_LateComposite` share an
@@ -497,6 +501,22 @@ mod tests {
     fn names(p: &NativeProgram, at: &[(usize, u32)]) -> Vec<&'static str> {
         let insns = gfx10::decode(&p.code).unwrap();
         at.iter().map(|&(a, _)| insns.iter().find(|i| i.offset == a).unwrap().name().unwrap()).collect()
+    }
+
+    #[test]
+    fn postfx_strips_are_restored_after_nested_unwind() {
+        let original = STRIPS.get();
+        with_postfx_strips(VIGNETTE, || {
+            let result = std::panic::catch_unwind(|| {
+                with_postfx_strips(OVERLAY, || {
+                    assert_eq!(STRIPS.get(), OVERLAY);
+                    panic!("test unwind");
+                });
+            });
+            assert!(result.is_err());
+            assert_eq!(STRIPS.get(), VIGNETTE);
+        });
+        assert_eq!(STRIPS.get(), original);
     }
 
     #[test]

@@ -787,10 +787,19 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
 /// translate` does, or with [`translate`]), with the loop limit of its own
 /// `DARNER_SHADER_LOOP_LIMIT_OF` names for it.
 pub fn with_program_loop_limit<R>(container: &[u8], f: impl FnOnce() -> R) -> R {
-    let was = PROGRAM_LOOP_LIMIT.with(|l| l.replace(program_loop_limit(container)));
-    let r = f();
-    PROGRAM_LOOP_LIMIT.with(|l| l.set(was));
-    r
+    with_loop_limit(program_loop_limit(container), f)
+}
+
+/// Restore the previous per-thread limit on every exit, including unwinding.
+fn with_loop_limit<R>(limit: Option<u32>, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<u32>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            PROGRAM_LOOP_LIMIT.with(|l| l.set(self.0));
+        }
+    }
+    let _reset = Reset(PROGRAM_LOOP_LIMIT.with(|l| l.replace(limit)));
+    f()
 }
 
 mod mesh_link;
@@ -960,10 +969,14 @@ thread_local! {
 /// Runs `f` (a translation) with the wave-wide form on, as `DARNER_WAVE_WIDE=1` has it for
 /// every program.
 fn with_wide_fallback<T>(f: impl FnOnce() -> T) -> T {
-    let before = WIDE_FALLBACK.replace(true);
-    let out = f();
-    WIDE_FALLBACK.set(before);
-    out
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            WIDE_FALLBACK.set(self.0);
+        }
+    }
+    let _reset = Reset(WIDE_FALLBACK.replace(true));
+    f()
 }
 
 /// `DARNER_WAVE_WIDE_FALLBACK=0`: a wave64 compute program no other form lowers on a 32-lane
@@ -2603,6 +2616,35 @@ mod tests {
         assert_eq!(parse_shader_opt(Some("511")), all);
         assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
         assert_eq!(parse_shader_opt(Some("on")), usual);
+    }
+
+    #[test]
+    fn shader_loop_limit_is_restored_after_nested_unwind() {
+        let original = super::translating_loop_limit();
+        super::with_loop_limit(Some(32), || {
+            let result = std::panic::catch_unwind(|| {
+                super::with_loop_limit(Some(64), || {
+                    assert_eq!(super::translating_loop_limit(), Some(64));
+                    panic!("test unwind");
+                });
+            });
+            assert!(result.is_err());
+            assert_eq!(super::translating_loop_limit(), Some(32));
+        });
+        assert_eq!(super::translating_loop_limit(), original);
+    }
+
+    #[test]
+    fn wide_fallback_is_restored_after_unwind() {
+        let original = super::WIDE_FALLBACK.get();
+        let result = std::panic::catch_unwind(|| {
+            super::with_wide_fallback(|| {
+                assert!(super::WIDE_FALLBACK.get());
+                panic!("test unwind");
+            });
+        });
+        assert!(result.is_err());
+        assert_eq!(super::WIDE_FALLBACK.get(), original);
     }
 
     #[test]
